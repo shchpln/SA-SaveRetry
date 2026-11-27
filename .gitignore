@@ -1,0 +1,11 @@
+/build/
+/dist/
+/plugin-sdk/
+*.asi
+*.log
+*.obj
+*.pdb
+*.zip
+*.b
+/backup*/
+/slot*/
