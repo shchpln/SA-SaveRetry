@@ -15,7 +15,7 @@ if (!$visualStudio) {
 $sdkSources = @('Patch.cpp', 'GameVersion.cpp', 'DynAddress.cpp', 'game\CRGBA.cpp', 'extensions\ScriptCommands.cpp', 'extensions\Paths.cpp') | ForEach-Object {
     Join-Path $sdkRoot "shared\$_"
 }
-$gameSources = @('CAESound', 'CAEWeaponAudioEntity', 'CAudioEngine', 'CCamera', 'CClock', 'CDraw', 'CEntity', 'CRect', 'CSprite2d', 'RenderWare', 'CGame', 'CGameLogic', 'CGenericGameStorage', 'CHud', 'CMenuManager', 'CPad', 'CPed', 'CPlaceable', 'CPools', 'CRunningScript', 'CStats', 'CStreaming', 'CText', 'CTheScripts', 'CTimer', 'CWeaponInfo', 'CWorld') | ForEach-Object {
+$gameSources = @('CAESound', 'CAEWeaponAudioEntity', 'CAudioEngine', 'CCamera', 'CClock', 'CDraw', 'CEntity', 'CRect', 'CSprite2d', 'RenderWare', 'CGame', 'CGenericGameStorage', 'CHud', 'CMenuManager', 'CPad', 'CPed', 'CPlaceable', 'CPools', 'CRunningScript', 'CStats', 'CStreaming', 'CText', 'CTheScripts', 'CTimer', 'CWanted', 'CWeaponInfo', 'CWorld') | ForEach-Object {
     Join-Path $sdkRoot "plugin_sa\game_sa\$_.cpp"
 }
 $pluginSources = Join-Path $PSScriptRoot 'SaveRetry.cpp'

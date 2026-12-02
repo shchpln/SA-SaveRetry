@@ -14,14 +14,12 @@
 #include "CClock.h"
 #include "CDraw.h"
 #include "CGame.h"
-#include "CGameLogic.h"
 #include "CGenericGameStorage.h"
 #include "CHeli.h"
 #include "CHud.h"
 #include "CMenuManager.h"
 #include "CPad.h"
 #include "CPlayerPed.h"
-#include "CPools.h"
 #include "CStats.h"
 #include "CStreaming.h"
 #include "CText.h"
@@ -29,11 +27,13 @@
 #include "CTimer.h"
 #include "CWeaponInfo.h"
 #include "CWorld.h"
+#include "CWanted.h"
 #include "Events.h"
 #include "GameVersion.h"
 #include "common.h"
 #include "eStats.h"
 #include "extensions/ScriptCommands.h"
+#include "NativeSaveFile.h"
 
 namespace {
 namespace fs = std::filesystem;
@@ -41,6 +41,8 @@ constexpr std::string_view yesToken = "~k~~CONVERSATION_YES~";
 constexpr std::string_view noToken = "~k~~CONVERSATION_NO~";
 constexpr std::string_view englishDefault =
     "Press ~k~~CONVERSATION_YES~ to retry this mission or ~k~~CONVERSATION_NO~ to dismiss.";
+constexpr const char* overwriteDefault =
+    "The autosave slot is occupied. Overwrite it? ~k~~CONVERSATION_YES~ - Yes, ~k~~CONVERSATION_NO~ - No.";
 constexpr unsigned maxPromptBytes = 255;
 constexpr unsigned hudStyleCount = 7;
 // CHud::DrawHelpText reports frontend event 32 on normal help-box appearance.
@@ -48,7 +50,7 @@ constexpr unsigned hudStyleCount = 7;
 constexpr int helpBoxAudioEvent = 32;
 
 enum class Language { Auto, American, Russian, Spanish };
-enum class Phase { Idle, Mission, Resolving, SavePending, RetryPending, Prompt, RetryFade, RetryBlack, RetryReveal };
+enum class Phase { Idle, Mission, Resolving, SavePending, OverwritePrompt, RetryPending, Prompt, RetryFade, RetryBlack, RetryReveal };
 // CCamera fades the overlay in with 0 (to black) and out with 1 (to gameplay).
 constexpr short fadeToBlack = 0;
 constexpr short fadeFromBlack = 1;
@@ -92,6 +94,8 @@ struct Snapshot {
     CVector position{};
     float heading{}, health{}, armour{};
     int money{}, area{};
+    int wantedLevel{};
+    bool hasWantedLevel{};
     unsigned selectedWeapon{};
     std::array<SavedWeapon, 13> weapons{};
     SavedClock clock;
@@ -100,13 +104,21 @@ struct Snapshot {
 fs::path directory, iniPath;
 std::ofstream logFile;
 bool autosaveEnabled = true, retryEnabled = true;
-bool resetMissionVehicles = true;
-std::vector<int> vehiclesBeforeFrame;
-std::vector<int> missionVehicles;
+bool retrySideMissions = false;
+bool currentMissionIsSide{};
+bool showSaveNotification = true;
+bool saveNotificationPending = false;
+unsigned saveNotificationSince{};
 unsigned timeoutMs = 10000;
+unsigned saveDelayMs = 5000;
+unsigned overwriteTimeoutMs = 10000;
+bool confirmOverwrite = true;
 int saveSlot = 7;
 Language language = Language::Auto;
 std::array<std::string, 4> prompts;
+std::array<std::string, 4> saveMessages;
+std::array<std::string, 4> overwritePrompts;
+std::string autosaveTarget;
 Phase phase = Phase::Idle;
 Snapshot snapshot;
 float passedAtStart{};
@@ -140,7 +152,7 @@ long ReadNumber(const wchar_t* section, const wchar_t* key, long fallback, long 
     return end != value.c_str() && !*end && number >= min && number <= max ? number : fallback;
 }
 
-std::string EncodePrompt(const std::string& utf8, Language target) {
+std::string EncodeGameText(const std::string& utf8, Language target) {
     if (utf8.empty() || utf8.size() > 1024) return {};
     wchar_t wide[1024];
     const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
@@ -165,29 +177,39 @@ std::string EncodePrompt(const std::string& utf8, Language target) {
             else if (glyph != std::wstring_view::npos && !(glyph >= 16 && glyph <= 18))
                 encoded.push_back(static_cast<char>(0x80 + glyph));
             else return {};
+        } else if (target == Language::Spanish && ch == L'¿') {
+            encoded.push_back(static_cast<char>(0xAF));
         } else {
             const auto glyph = western.find(ch);
             if (glyph == std::wstring_view::npos) return {};
             encoded.push_back(static_cast<char>(0x80 + glyph));
         }
     }
-    if (encoded.find(yesToken) == std::string::npos || encoded.find(noToken) == std::string::npos)
-        return {};
     return encoded;
 }
 
-void LoadPrompt(Language target, const wchar_t* filename) {
+void LoadMessages(Language target, const wchar_t* filename) {
     std::ifstream input(directory / L"translations" / filename, std::ios::binary);
     std::string line;
     while (std::getline(input, line)) {
         if (line.starts_with("\xef\xbb\xbf")) line.erase(0, 3);
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (!line.starts_with("ASRETRY ") && !line.starts_with("ASRETRY\t")) continue;
-        prompts[static_cast<unsigned>(target)] = EncodePrompt(line.substr(8), target);
-        if (!prompts[static_cast<unsigned>(target)].empty()) return;
-        break;
+        const auto separator = line.find_first_of(" \t");
+        if (separator == std::string::npos) continue;
+        const std::string_view key(line.data(), separator);
+        const auto index = static_cast<unsigned>(target);
+        auto* choice = retryEnabled && key == "ASRETRY" ? &prompts[index] :
+            autosaveEnabled && confirmOverwrite && key == "ASOVRWR" ? &overwritePrompts[index] : nullptr;
+        if (choice && choice->empty()) {
+            auto message = EncodeGameText(line.substr(separator + 1), target);
+            if (message.find(yesToken) != std::string::npos && message.find(noToken) != std::string::npos)
+                *choice = std::move(message);
+        } else if (key == "ASSAVED" && saveMessages[index].empty()) {
+            saveMessages[index] = EncodeGameText(line.substr(separator + 1), target);
+        }
     }
-    Log("Missing or invalid ASRETRY translation. English fallback available.");
+    if (retryEnabled && prompts[static_cast<unsigned>(target)].empty())
+        Log("Missing or invalid ASRETRY translation. English fallback available.");
 }
 
 Language DetectLanguage() {
@@ -207,12 +229,12 @@ Language DetectLanguage() {
     return FrontEndMenuManager.m_nPrefsLanguage == spanishId ? Language::Spanish : Language::American;
 }
 
-const char* RetryPrompt() {
+const char* LocalizedText(const std::array<std::string, 4>& messages, const char* fallback) {
     const auto selected = language == Language::Auto ? DetectLanguage() : language;
-    const auto& translated = prompts[static_cast<unsigned>(selected)];
+    const auto& translated = messages[static_cast<unsigned>(selected)];
     if (!translated.empty()) return translated.c_str();
-    const auto& english = prompts[static_cast<unsigned>(Language::American)];
-    return english.empty() ? englishDefault.data() : english.c_str();
+    const auto& english = messages[static_cast<unsigned>(Language::American)];
+    return english.empty() ? fallback : english.c_str();
 }
 
 void ClearOwnedHelp() {
@@ -220,6 +242,22 @@ void ClearOwnedHelp() {
     if (!ownedHelp.empty() && ownedHelp == CHud::m_pHelpMessage)
         CHud::SetHelpMessage(nullptr, false, false, false);
     ownedHelp.clear();
+}
+
+bool ShowChoicePrompt(const char* text) {
+    if (CHud::HelpMessageDisplayed()) return false;
+    CHud::SetHelpMessage(text, false, true, false);
+    if (!CHud::HelpMessageDisplayed() || !CHud::m_pHelpMessage[0]) return false;
+    ownedHelp = CHud::m_pHelpMessage;
+    // Permanent help opens directly, bypassing its normal appearance sound.
+    AudioEngine.ReportFrontendAudioEvent(helpBoxAudioEvent, 0.0f, 1.0f);
+    return true;
+}
+
+void DismissOverwritePrompt() {
+    ClearOwnedHelp();
+    autosaveTarget.clear();
+    phase = Phase::Idle;
 }
 
 bool OwnsRetryFade() {
@@ -232,13 +270,15 @@ bool IsRetryTransition() {
 }
 
 void ResetMission() {
-    if (IsRetryTransition() && OwnsRetryFade()) TheCamera.Fade(retryFadeSeconds, fadeFromBlack);
-    ClearOwnedHelp();
+    saveNotificationPending = false;
+    if (phase == Phase::OverwritePrompt) DismissOverwritePrompt();
+    if (retryEnabled) {
+        if (IsRetryTransition() && OwnsRetryFade()) TheCamera.Fade(retryFadeSeconds, fadeFromBlack);
+        ClearOwnedHelp();
+        failureSeen = false;
+        failureWasVisible = false;
+    }
     phase = Phase::Idle;
-    failureSeen = false;
-    failureWasVisible = false;
-    vehiclesBeforeFrame.clear();
-    missionVehicles.clear();
 }
 
 bool FailureVisible() {
@@ -254,6 +294,9 @@ void RememberStart(CPlayerPed& player, const CPlayerInfo& info) {
     snapshot.health = player.m_fHealth;
     snapshot.armour = player.m_fArmour;
     snapshot.money = info.m_nMoney;
+    const auto* wanted = player.GetWanted();
+    snapshot.hasWantedLevel = wanted != nullptr;
+    if (wanted) snapshot.wantedLevel = static_cast<int>(wanted->m_nWantedLevel);
     snapshot.area = player.m_nAreaCode;
     snapshot.selectedWeapon = player.m_nSelectedWepSlot;
     snapshot.clock.Capture();
@@ -267,60 +310,12 @@ bool MultiplayerActive() {
     return GetModuleHandleW(L"samp.dll") || GetModuleHandleW(L"omp-client.dll");
 }
 
-void CaptureVehiclesBeforeFrame() {
-    if (phase == Phase::Mission || MultiplayerActive() || CGame::bMissionPackGame ||
-        !CWorld::Players[0].m_pPed || CWorld::Players[1].m_pPed || FrontEndMenuManager.m_bMenuActive) return;
-    auto* pool = CPools::ms_pVehiclePool;
-    if (!pool) return;
-    // Capture before scripts run so vehicles spawned on the mission's first frame are included.
-    vehiclesBeforeFrame.assign(pool->m_nSize, -1);
-    for (int i = 0; i < pool->m_nSize; ++i) {
-        if (auto* vehicle = pool->GetAt(i)) vehiclesBeforeFrame[i] = pool->GetRef(vehicle);
-    }
-}
-
-void TrackMissionVehicles() {
-    auto* pool = CPools::ms_pVehiclePool;
-    if (!pool || vehiclesBeforeFrame.size() != static_cast<size_t>(pool->m_nSize)) return;
-    for (int i = 0; i < pool->m_nSize; ++i) {
-        auto* vehicle = pool->GetAt(i);
-        if (!vehicle || vehicle->m_nCreatedBy != MISSION_VEHICLE) continue;
-        const int ref = pool->GetRef(vehicle);
-        // Pool references contain a generation, so a recycled slot is a different vehicle.
-        if (ref != vehiclesBeforeFrame[i]) missionVehicles[i] = ref;
-    }
-}
-
-void RemoveMissionVehicles() {
-    auto* pool = CPools::ms_pVehiclePool;
-    if (!pool) return;
-    const auto isEmpty = [](const CVehicle& vehicle) {
-        return !vehicle.m_pDriver && !vehicle.m_nNumPassengers;
-    };
-    const auto canRemove = [&](CVehicle* vehicle) {
-        return !vehicle || (isEmpty(*vehicle) &&
-            std::find(missionVehicles.begin(), missionVehicles.end(), pool->GetRef(vehicle)) != missionVehicles.end());
-    };
-    unsigned removed = 0;
-    unsigned protectedVehicles = 0;
-    for (const int ref : missionVehicles) {
-        if (ref < 0) continue;
-        auto* vehicle = pool->GetAtRef(ref);
-        if (!vehicle) continue; // Native mission cleanup may already have removed it.
-        if (!isEmpty(*vehicle) || !canRemove(vehicle->m_pTractor) || !canRemove(vehicle->m_pTrailer)) {
-            ++protectedVehicles;
-            continue;
-        }
-        // Use the native deletion command so the world, pool and vehicle references are updated.
-        plugin::Command<plugin::Commands::DELETE_CAR>(ref);
-        if (!pool->GetAtRef(ref)) ++removed;
-    }
-    if (logFile) logFile << "Mission vehicles removed: " << removed
-                        << ", occupied or attached to protected vehicles: " << protectedVehicles << std::endl;
-    missionVehicles.clear();
-}
-
 void RestoreStart(CPlayerPed& player, CPlayerInfo& info) {
+    const auto displacement = player.GetPosition() - snapshot.position;
+    constexpr float localRetryDistance = 200.0f;
+    const bool loadDestination = CGame::currArea != snapshot.area ||
+        displacement.x * displacement.x + displacement.y * displacement.y +
+            displacement.z * displacement.z > localRetryDistance * localRetryDistance;
     // The native warp command detaches the actor and updates the vehicle's occupants.
     if (player.bInVehicle) {
         plugin::Command<plugin::Commands::WARP_CHAR_FROM_CAR_TO_COORD>(static_cast<CPed*>(&player),
@@ -328,9 +323,12 @@ void RestoreStart(CPlayerPed& player, CPlayerInfo& info) {
     }
     CGame::currArea = snapshot.area;
     player.m_nAreaCode = static_cast<unsigned char>(snapshot.area);
-    CGameLogic::SortOutStreamingAndMemory(&snapshot.position, snapshot.heading);
     player.Teleport(snapshot.position, false);
     player.SetHeading(snapshot.heading);
+    if (loadDestination) {
+        CStreaming::LoadSceneCollision(&snapshot.position);
+        CStreaming::LoadScene(&snapshot.position);
+    }
 
     std::vector<int> models;
     for (const auto& weapon : snapshot.weapons) {
@@ -357,6 +355,10 @@ void RestoreStart(CPlayerPed& player, CPlayerInfo& info) {
     info.m_nMoney = snapshot.money;
     player.m_fHealth = snapshot.health;
     player.m_fArmour = snapshot.armour;
+    if (snapshot.hasWantedLevel) {
+        // The native setter updates pursuit state along with the displayed stars.
+        if (auto* wanted = player.GetWanted()) wanted->SetWantedLevel(snapshot.wantedLevel);
+    }
 }
 
 bool MissionScriptStillActive() {
@@ -371,7 +373,35 @@ bool MissionScriptStillActive() {
     return false;
 }
 
-void SaveAfterMission() {
+bool SideMissionScriptActive() {
+    // Stock side-activity script names from main.scm. Story branches such as
+    // Zero and Wang Cars use their regular story mission scripts.
+    constexpr const char* names[]{
+        "NONE", "DUAL", "SHTR", "GRAV", "OTB", "POOL2", "LOWR", "ZERO5",
+        "SHRANGE", "GYMLS", "GYMSF", "GYMLV", "TRUCK", "QUARRY", "BOAT", "BSKOOL",
+        "TAXIODD", "AMBULAN", "FIRETRU", "COPCAR", "BURGJB", "FREIGHT", "PIMP",
+        "BLOOD", "KICKSTA", "TRIA", "BCOUR", "MTBIKER", "STUNT", "BUYPRO1"
+    };
+    for (auto* script = CTheScripts::pActiveScripts; script; script = script->m_pNext) {
+        if (!script->m_bIsMission || script->m_bIsExternal) continue;
+        if (std::any_of(std::begin(names), std::end(names), [script](const char* name) {
+            return _strnicmp(script->m_szName, name, sizeof script->m_szName) == 0;
+        })) return true;
+    }
+    return false;
+}
+
+std::string AutosavePath() {
+    auto* const saveName = CGenericGameStorage::ms_ValidSaveName;
+    std::array<char, 256> previousName{};
+    std::copy_n(saveName, previousName.size(), previousName.begin());
+    CGenericGameStorage::MakeValidSaveName(saveSlot);
+    const std::string finalName(saveName);
+    std::copy(previousName.begin(), previousName.end(), saveName);
+    return finalName;
+}
+
+void SaveAfterMission(const std::string& finalName, save_retry::SaveFileKind kind) {
     // SaveSlot normally runs safehouse side effects first (including advancing time).
     // Set the native filename and call its serializer directly. Both calls were verified
     // in the local 1.0 US Hoodlum SaveSlot disassembly at 0x619060.
@@ -381,24 +411,22 @@ void SaveAfterMission() {
     std::array<char, 260> previousLastSaved{};
     std::copy_n(saveName, previousName.size(), previousName.begin());
     std::copy_n(lastSavedName, previousLastSaved.size(), previousLastSaved.begin());
-    CGenericGameStorage::MakeValidSaveName(saveSlot);
-    const std::string finalName(saveName);
-    const auto temporary = finalName + ".autosave.tmp";
-    if (finalName.empty() || temporary.size() >= previousName.size()) {
-        std::copy(previousName.begin(), previousName.end(), saveName);
-        Log("Autosave path is invalid.");
-        return;
-    }
-    std::copy_n(temporary.c_str(), temporary.size() + 1, saveName);
-    const bool saved = CGenericGameStorage::GenericSave(0);
-    std::copy(previousName.begin(), previousName.end(), saveName);
-    if (saved && MoveFileExA(temporary.c_str(), finalName.c_str(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    const bool saved = save_retry::WriteNativeSaveFile(finalName, kind,
+        [&](const char* temporary) {
+            const auto length = std::strlen(temporary);
+            if (length >= previousName.size()) return false;
+            std::copy_n(temporary, length + 1, saveName);
+            const bool serialized = CGenericGameStorage::GenericSave(0);
+            std::copy(previousName.begin(), previousName.end(), saveName);
+            return serialized;
+        });
+    if (saved) {
         std::copy_n(finalName.c_str(), finalName.size() + 1, lastSavedName);
         Log("Autosave written.");
+        saveNotificationPending = showSaveNotification;
+        saveNotificationSince = CTimer::m_snTimeInMilliseconds;
     } else {
         std::copy(previousLastSaved.begin(), previousLastSaved.end(), lastSavedName);
-        DeleteFileA(temporary.c_str());
         Log("Autosave failed. Previous slot was preserved.");
     }
 }
@@ -411,19 +439,47 @@ void Update() {
         ResetMission();
         return;
     }
-    if (FrontEndMenuManager.m_bMenuActive) return;
+    if (FrontEndMenuManager.m_bMenuActive) {
+        if (phase == Phase::OverwritePrompt) DismissOverwritePrompt();
+        return;
+    }
 
     const unsigned now = CTimer::m_snTimeInMilliseconds;
     const bool onMission = CTheScripts::IsPlayerOnAMission();
-    const bool failureVisible = retryEnabled && FailureVisible();
-    const bool newFailure = failureVisible && !failureWasVisible;
-    failureWasVisible = failureVisible;
+    bool newFailure = false;
+    if (retryEnabled) {
+        const bool failureVisible = FailureVisible();
+        newFailure = failureVisible && !failureWasVisible;
+        failureWasVisible = failureVisible;
+    }
     auto* pad = CPad::GetPad(0);
     const bool controllable = !TheCamera.m_bWideScreenOn && !pad->DisablePlayerControls &&
         info.m_nPlayerState == PLAYERSTATE_PLAYING && player->m_fHealth > 0.0f;
     const bool ready = controllable && !TheCamera.m_bFading;
+    if (phase == Phase::OverwritePrompt) {
+        if (onMission || !ready || player->bInVehicle || now - phaseSince >= overwriteTimeoutMs ||
+            ownedHelp != CHud::m_pHelpMessage || pad->ConversationNoJustDown()) {
+            DismissOverwritePrompt();
+        } else if (pad->ConversationYesJustDown()) {
+            if (!MissionScriptStillActive()) {
+                const auto path = std::move(autosaveTarget);
+                DismissOverwritePrompt();
+                SaveAfterMission(path, save_retry::SaveFileKind::Autosave);
+            }
+        }
+    }
+    if (saveNotificationPending) {
+        if (onMission || now - saveNotificationSince >= 10000) {
+            saveNotificationPending = false;
+        } else if (ready && phase == Phase::Idle && !CHud::HelpMessageDisplayed()) {
+            const auto* message = LocalizedText(saveMessages, "Game saved.");
+            // Non-permanent help uses GTA's normal appearance sound and display timer.
+            CHud::SetHelpMessage(message, true, false, false);
+            saveNotificationPending = std::strcmp(CHud::m_pHelpMessage, message) != 0;
+        }
+    }
 
-    if (IsRetryTransition()) {
+    if (retryEnabled && IsRetryTransition()) {
         if (!OwnsRetryFade() || onMission || !controllable) {
             // A mission or another camera transition may take control while fading.
             ResetMission();
@@ -439,7 +495,6 @@ void Update() {
                     return;
                 }
                 RestoreStart(*player, info);
-                if (resetMissionVehicles) RemoveMissionVehicles();
                 snapshot.clock.Restore();
                 Log("Restored mission-start player state and clock under a black screen.");
                 // Keep the overlay through the first camera update at the destination.
@@ -454,16 +509,20 @@ void Update() {
 
     if (onMission) {
         if (phase != Phase::Mission) {
-            ClearOwnedHelp();
             passedAtStart = CStats::GetStatValue(STAT_MISSIONS_PASSED);
-            failureSeen = false;
-            if (retryEnabled) RememberStart(*player, info);
-            if (retryEnabled && resetMissionVehicles) missionVehicles.assign(vehiclesBeforeFrame.size(), -1);
+            if (retryEnabled) {
+                ClearOwnedHelp();
+                failureSeen = false;
+                currentMissionIsSide = false;
+                RememberStart(*player, info);
+            }
             phase = Phase::Mission;
         }
-        if (retryEnabled && resetMissionVehicles && missionVehicles.size() == vehiclesBeforeFrame.size())
-            TrackMissionVehicles();
-        failureSeen |= newFailure;
+        if (retryEnabled) {
+            failureSeen |= newFailure;
+            if (!retrySideMissions && !currentMissionIsSide)
+                currentMissionIsSide = SideMissionScriptActive();
+        }
         return;
     }
 
@@ -473,35 +532,49 @@ void Update() {
     }
     if (phase == Phase::Resolving) {
         // Mission cleanup and the result HUD can land on different script frames.
-        failureSeen |= newFailure;
+        if (retryEnabled) failureSeen |= newFailure;
         if (CStats::GetStatValue(STAT_MISSIONS_PASSED) > passedAtStart) {
             phase = autosaveEnabled ? Phase::SavePending : Phase::Idle;
-        } else if (failureSeen && retryEnabled) {
-            phase = Phase::RetryPending;
+            phaseSince = now;
+        } else if (retryEnabled && failureSeen) {
+            phase = currentMissionIsSide ? Phase::Idle : Phase::RetryPending;
         } else if (now - phaseSince >= 4000) {
             phase = Phase::Idle;
         }
     }
 
-    if (phase == Phase::SavePending && ready && !player->bInVehicle) {
+    if (phase == Phase::SavePending && now - phaseSince >= saveDelayMs && ready && !player->bInVehicle) {
         // $ONMISSION can clear before the thread exits. The save stores script IPs
         // but cannot reload bytecode from the transient mission block.
         if (MissionScriptStillActive()) return;
-        phase = Phase::Idle;
-        SaveAfterMission();
+        auto path = AutosavePath();
+        const DWORD attributes = GetFileAttributesA(path.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES) {
+            phase = Phase::Idle;
+            if (GetLastError() == ERROR_FILE_NOT_FOUND)
+                SaveAfterMission(path, save_retry::SaveFileKind::NewAutosave);
+            else
+                Log("Could not check the autosave slot.");
+        } else if (attributes & FILE_ATTRIBUTE_DIRECTORY) {
+            phase = Phase::Idle;
+            Log("Autosave slot path is a directory.");
+        } else if (!confirmOverwrite) {
+            phase = Phase::Idle;
+            SaveAfterMission(path, save_retry::SaveFileKind::Autosave);
+        } else if (ShowChoicePrompt(LocalizedText(overwritePrompts, overwriteDefault))) {
+            autosaveTarget = std::move(path);
+            phase = Phase::OverwritePrompt;
+            phaseSince = now;
+        }
+        return; // A confirmation must arrive on a later frame.
     }
+    if (!retryEnabled) return;
     if (phase == Phase::RetryPending) {
         if (now - phaseSince >= 90000) {
             phase = Phase::Idle;
-        } else if (ready && !CHud::HelpMessageDisplayed()) {
-            CHud::SetHelpMessage(RetryPrompt(), false, true, false);
-            if (CHud::HelpMessageDisplayed() && CHud::m_pHelpMessage[0]) {
-                ownedHelp = CHud::m_pHelpMessage;
-                phase = Phase::Prompt;
-                phaseSince = now;
-                // Permanent help opens directly, bypassing the normal appearance sound.
-                AudioEngine.ReportFrontendAudioEvent(helpBoxAudioEvent, 0.0f, 1.0f);
-            }
+        } else if (ready && ShowChoicePrompt(LocalizedText(prompts, englishDefault.data()))) {
+            phase = Phase::Prompt;
+            phaseSince = now;
         }
         return; // Do not consume the key press from before the prompt appeared.
     }
@@ -532,22 +605,28 @@ void Initialize(HMODULE module) {
         return;
     }
     autosaveEnabled = ReadNumber(L"Autosave", L"Enabled", 1, 0, 1) != 0;
+    confirmOverwrite = ReadNumber(L"Autosave", L"ConfirmOverwrite", 1, 0, 1) != 0;
+    showSaveNotification = ReadNumber(L"Autosave", L"ShowSaveNotification", 1, 0, 1) != 0;
     retryEnabled = ReadNumber(L"Retry", L"Enabled", 1, 0, 1) != 0;
-    resetMissionVehicles = ReadNumber(L"Retry", L"ResetMissionVehicles", 1, 0, 1) != 0;
-    if (!autosaveEnabled && !retryEnabled) {
-        Log("Both gameplay features are disabled.");
-        return;
+    if (retryEnabled) {
+        retrySideMissions = ReadNumber(L"Retry", L"SideMissions", 0, 0, 1) != 0;
+        timeoutMs = static_cast<unsigned>(ReadNumber(L"Retry", L"RetryTimeoutSeconds", 10, 1, 120)) * 1000;
     }
     saveSlot = static_cast<int>(ReadNumber(L"Autosave", L"Slot", 8, 1, 8)) - 1;
-    timeoutMs = static_cast<unsigned>(ReadNumber(L"Retry", L"RetryTimeoutSeconds", 10, 1, 120)) * 1000;
-    if (retryEnabled) {
+    saveDelayMs = static_cast<unsigned>(ReadNumber(L"Autosave", L"DelaySeconds", 5, 0, 120)) * 1000;
+    overwriteTimeoutMs = static_cast<unsigned>(ReadNumber(L"Autosave", L"OverwriteTimeoutSeconds", 10, 1, 120)) * 1000;
+    if (retryEnabled || autosaveEnabled) {
         const auto setting = ReadIni(iniPath, L"Retry", L"Language");
         if (_wcsicmp(setting.c_str(), L"american") == 0) language = Language::American;
         if (_wcsicmp(setting.c_str(), L"russian") == 0) language = Language::Russian;
         if (_wcsicmp(setting.c_str(), L"spanish") == 0) language = Language::Spanish;
-        LoadPrompt(Language::American, L"SaveRetry.american.fxt");
-        LoadPrompt(Language::Russian, L"SaveRetry.russian.fxt");
-        LoadPrompt(Language::Spanish, L"SaveRetry.spanish.fxt");
+        LoadMessages(Language::American, L"SaveRetry.american.fxt");
+        LoadMessages(Language::Russian, L"SaveRetry.russian.fxt");
+        LoadMessages(Language::Spanish, L"SaveRetry.spanish.fxt");
+    }
+    if (!autosaveEnabled && !retryEnabled) {
+        Log("Both gameplay features are disabled.");
+        return;
     }
     // Plugin-SDK chains the Hoodlum frame call. HUD and game state
     // access stays on the game thread. A non-call patch cannot be chained safely.
@@ -557,7 +636,6 @@ void Initialize(HMODULE module) {
         return;
     }
     plugin::Events::gameProcessEvent += Update;
-    if (retryEnabled && resetMissionVehicles) plugin::Events::gameProcessEvent.before += CaptureVehiclesBeforeFrame;
     plugin::Events::restartGameEvent += ResetMission;
     Log("Autosave initialized.");
 }

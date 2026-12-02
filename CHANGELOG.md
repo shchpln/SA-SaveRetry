@@ -1,7 +1,23 @@
 # Changelog
 
+## 2026-12-02
+
+- Feat: Disable retry prompts for stock side activities by default and add an INI option to enable them.
+- Fix: Always restore the mission-start wanted level on retry.
+- Feat: Ask for confirmation before replacing an occupied autosave slot, with a configurable ten-second timeout and an option to disable the prompt.
+- Fix: Remove additional vehicle tracking and deletion from mission retry.
+- Fix: Remove the broad streaming reset from mission retry and load the destination scene and collision for long-distance or cross-area returns.
+- Feat: Add a configurable delay before autosaving after a successful mission, defaulting to five seconds.
+
+## 2026-11-29
+
+- Validate the native save size and checksum before replacing an autosave slot.
+- Restored the wait for CJ to exit his vehicle before autosaving after a successful mission.
+- Added a localized help box with the standard GTA interface sound after successful autosaves. Added `ShowSaveNotification`, enabled by default.
+
 ## 2026-11-27
 
+- Unreleased: restore the mission-start wanted level when accepting a retry. Added `RestoreWantedLevel`, enabled by default.
 - Removed Windows version metadata from the ASI. The release archive retains the 1.0 version number.
 
 - Released version 1.0. Changed the default for `EnableLogging` from `1` to `0` and named the diagnostic file `SaveRetry.log`.
