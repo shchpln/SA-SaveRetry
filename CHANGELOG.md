@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- Skip a redundant mission fade-out after retry teleport, allow the scripted fade-in, and reveal automatically when needed.
+- Add independent retry settings for weapons and ammunition, and for health and armour. Both default to enabled.
+- Add an INI switch for restoring CJ's cash balance on mission retry. Enabled by default.
+- Add an optional outfit, haircut and tattoo rollback on mission retry.
+- Move the shared language setting from Retry to General.
+- Add an INI switch for restoring CJ's physical attributes, hunger and skills on retry. Disabled by default.
+- Preserve collectibles by default and add an option to restore their mission-start state, including unique jumps.
+- Restore CJ's physical attributes and skills, collectibles, and graffiti on mission retry.
+- Restore collected respawning world pickups when retrying a mission, including AmmoChase one-time collection state.
+- Wait for a fully black rendered frame before teleporting on mission retry.
+- Add a localized suffix to new autosave titles, configurable with `ShowNameSuffix`.
+
 ## 2026-12-02
 
 - Feat: Disable retry prompts for stock side activities by default and add an INI option to enable them.

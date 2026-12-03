@@ -13,10 +13,10 @@ namespace save_retry {
 
 enum class SaveFileKind { Autosave, NewAutosave };
 
-inline bool IsValidPcSave(const char* path) {
+inline bool PreparePcSave(const char* path, std::string_view suffix) {
     // Hoodlum PC saves have a four-byte little-endian sum of the preceding bytes.
     constexpr std::size_t saveSize = 202752;
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary | std::ios::ate);
     if (!file || file.tellg() != static_cast<std::streamoff>(saveSize)) return false;
     file.seekg(0);
     std::vector<unsigned char> bytes(saveSize);
@@ -26,11 +26,34 @@ inline bool IsValidPcSave(const char* path) {
     for (std::size_t index = 0; index < saveSize - sizeof(checksum); ++index) checksum += bytes[index];
     std::uint32_t stored{};
     std::memcpy(&stored, bytes.data() + saveSize - sizeof(stored), sizeof(stored));
-    return checksum == stored;
+    if (checksum != stored) return false;
+    if (suffix.empty()) return true;
+
+    // The simple variables block stores the title after "BLOCK" and its version.
+    constexpr std::size_t titleOffset = 9;
+    constexpr std::size_t titleSize = 24;
+    if (suffix.size() + 1 >= titleSize) return false;
+    auto* title = reinterpret_cast<char*>(bytes.data() + titleOffset);
+    std::size_t length = 0;
+    const auto limit = titleSize - suffix.size() - 2;
+    while (length < limit && title[length]) ++length;
+    while (length && title[length - 1] == ' ') --length;
+    for (std::size_t i = 0; i < titleSize; ++i) checksum -= bytes[titleOffset + i];
+    std::memset(title + length, 0, titleSize - length);
+    if (length) title[length++] = ' ';
+    std::memcpy(title + length, suffix.data(), suffix.size());
+    for (std::size_t i = 0; i < titleSize; ++i) checksum += bytes[titleOffset + i];
+    file.seekp(titleOffset);
+    file.write(title, titleSize);
+    file.seekp(saveSize - sizeof(checksum));
+    file.write(reinterpret_cast<const char*>(&checksum), sizeof(checksum));
+    file.close();
+    return !file.fail();
 }
 
 template<class Serialize>
-bool WriteNativeSaveFile(const std::string& finalPath, SaveFileKind kind, Serialize serialize) {
+bool WriteNativeSaveFile(const std::string& finalPath, SaveFileKind kind,
+    std::string_view suffix, Serialize serialize) {
     const std::string_view numberedSavePath = finalPath;
     const auto separator = numberedSavePath.find_last_of("\\/");
     const auto filename = separator == std::string_view::npos ?
@@ -43,7 +66,7 @@ bool WriteNativeSaveFile(const std::string& finalPath, SaveFileKind kind, Serial
     std::array<char, MAX_PATH> temporary{};
     if (!GetTempFileNameA(directory.c_str(), "SRT", 0, temporary.data())) return false;
     const DWORD flags = MOVEFILE_WRITE_THROUGH | (kind == SaveFileKind::Autosave ? MOVEFILE_REPLACE_EXISTING : 0);
-    if (serialize(temporary.data()) && IsValidPcSave(temporary.data()) &&
+    if (serialize(temporary.data()) && PreparePcSave(temporary.data(), suffix) &&
         MoveFileExA(temporary.data(), finalPath.c_str(), flags)) return true;
     DeleteFileA(temporary.data());
     return false;

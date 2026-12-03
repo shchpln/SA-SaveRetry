@@ -24,7 +24,17 @@ Mission scripts handle vehicle cleanup after a failure. An issue with the street
 
 Retry prompts for recognized stock side activities are off by default. Set `SideMissions=1` under `[Retry]` to enable them for activities that trigger the standard mission failure prompt.
 
-The bundled prompts are `SaveRetry.american.fxt`, `SaveRetry.russian.fxt` and `SaveRetry.spanish.fxt`. `Language=auto` queries LanguageSwitcher when its API is available and otherwise uses the stock game setting. Set `Language=american`, `russian` or `spanish` to override detection. The Russian prompt is encoded for the Russian Localization Support font atlas. To edit a prompt, save the FXT as UTF-8 and keep the `ASRETRY` key and both `~k~~CONVERSATION_…~` button tags.
+Collectible progress carries over after a failed attempt by default. Set `RestoreCollectibles=1` under `[Retry]` to restore tags, snapshots, horseshoes, oysters and unique jumps to their mission-start state.
+
+Changes to CJ's physical attributes, hunger and skills carry over by default. Set `RestoreCharacterStats=1` under `[Retry]` to restore their mission-start values.
+
+Set `RestoreClothes=1` under `[Retry]` to restore CJ's outfit, haircut and tattoos. The default is 0.
+
+Set `RestoreMoney=0` under `[Retry]` to keep CJ's current cash balance when retrying. The default is 1.
+
+Set `RestoreWeapons=0` to keep CJ's current inventory, ammunition and selected weapon. Set `RestoreHealthAndArmour=0` to keep his current health and armour. Both settings are under `[Retry]` and default to 1.
+
+The bundled prompts are `SaveRetry.american.fxt`, `SaveRetry.russian.fxt` and `SaveRetry.spanish.fxt`. Under `[General]`, `Language=auto` queries LanguageSwitcher when its API is available and otherwise uses the stock game setting. Set `Language=american`, `russian` or `spanish` to override detection. The Russian prompt is encoded for the Russian Localization Support font atlas. To edit a prompt, save the FXT as UTF-8 and keep the `ASRETRY` key and both `~k~~CONVERSATION_…~` button tags.
 
 ## Build
 
