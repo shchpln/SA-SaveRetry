@@ -1,7 +1,10 @@
 # Changelog
 
-## Unreleased
+## 2026-12-04
 
+- Avoid the explicit scene model eviction pass on long-distance retries.
+- Treat entering a vehicle after the autosave overwrite prompt opens as a decline.
+- Add a configurable delay before the mission retry prompt. Defaults to three seconds.
 - Skip a redundant mission fade-out after retry teleport, allow the scripted fade-in, and reveal automatically when needed.
 - Add independent retry settings for weapons and ammunition, and for health and armour. Both default to enabled.
 - Add an INI switch for restoring CJ's cash balance on mission retry. Enabled by default.

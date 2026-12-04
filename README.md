@@ -18,6 +18,8 @@ After a successful autosave, GTA shows a localized confirmation with its standar
 
 ## Mission retry
 
+The retry prompt waits at least three game seconds after a detected failure. Set `RetryDelaySeconds` under `[Retry]` to a value from 0 to 120. A value of 0 removes the delay. The response timer starts when the prompt appears.
+
 After a failure, the standard GTA help box offers retry and dismiss using the configured conversation controls (Y and N by default). The response window is 10 seconds by default. Accepting fades the screen to black, returns CJ to the saved position, and restores his money, weapons, health, armour, wanted level and game clock. Enter the mission marker again to launch the mission through GTA. Declining or letting the prompt expire continues gameplay.
 
 Mission scripts handle vehicle cleanup after a failure. An issue with the street entrance door disappearing on a repeat of *Small Town Bank* has been reported in a modded installation and has not been diagnosed.

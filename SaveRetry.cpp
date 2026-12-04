@@ -26,6 +26,7 @@
 #include "CStuntJumpManager.h"
 #include "CTagManager.h"
 #include "CStreaming.h"
+#include "CStreamingInfo.h"
 #include "CText.h"
 #include "CTheScripts.h"
 #include "CTimer.h"
@@ -169,6 +170,7 @@ bool saveNotificationPending = false;
 unsigned saveNotificationSince{};
 std::string_view autosaveWaitReason;
 unsigned timeoutMs = 10000;
+unsigned retryDelayMs = 3000;
 unsigned saveDelayMs = 5000;
 unsigned overwriteTimeoutMs = 10000;
 unsigned overwriteRemainingMs{};
@@ -637,7 +639,15 @@ void RestoreStart(CPlayerPed& player, CPlayerInfo& info) {
     player.SetHeading(snapshot.heading);
     if (loadDestination) {
         CStreaming::LoadSceneCollision(&snapshot.position);
-        CStreaming::LoadScene(&snapshot.position);
+        // LoadScene can evict vehicle models during a retry. A reported VehDeform
+        // crash involved a write through a potentially stale RenderWare atomic pointer.
+        // Avoid that eviction pass for all retries without assuming it caused the crash.
+        CStreaming::AddLodsToRequestList(&snapshot.position, PRIORITY_REQUEST);
+        CStreaming::AddModelsToRequestList(&snapshot.position, PRIORITY_REQUEST);
+        CStreaming::LoadAllRequestedModels(true);
+        Log("Retry streaming: loaded destination models without the scene eviction pass.");
+    } else {
+        Log("Retry streaming: local teleport without a forced scene load.");
     }
     const bool bodyChanged = restoreCharacterStats && RestoreCharacter(player, info);
     if (restoreClothes || bodyChanged) RestoreAppearance(player, bodyChanged);
@@ -757,12 +767,14 @@ void Update() {
         info.m_nPlayerState == PLAYERSTATE_PLAYING && player->m_fHealth > 0.0f;
     const bool ready = controllable && !TheCamera.m_bFading;
     if (phase == Phase::OverwritePrompt) {
-        if (onMission || info.m_nPlayerState != PLAYERSTATE_PLAYING || player->m_fHealth <= 0.0f) {
+        if (player->bInVehicle) {
+            Log("Autosave confirmation declined by entering a vehicle.");
+            DismissOverwritePrompt();
+        } else if (onMission || info.m_nPlayerState != PLAYERSTATE_PLAYING || player->m_fHealth <= 0.0f) {
             Log("Autosave confirmation closed without writing a save.");
             DismissOverwritePrompt();
         } else if (ownedHelp.empty()) {
-            if (ready && !player->bInVehicle &&
-                ShowChoicePrompt(LocalizedText(overwritePrompts, overwriteDefault))) {
+            if (ready && ShowChoicePrompt(LocalizedText(overwritePrompts, overwriteDefault))) {
                 phaseSince = now;
                 Log("Autosave overwrite confirmation resumed.");
             }
@@ -770,12 +782,12 @@ void Update() {
         } else if (now - phaseSince >= overwriteRemainingMs) {
             Log("Autosave confirmation expired.");
             DismissOverwritePrompt();
-        } else if (!ready || player->bInVehicle || ownedHelp != CHud::m_pHelpMessage) {
+        } else if (!ready || ownedHelp != CHud::m_pHelpMessage) {
             overwriteRemainingMs -= now - phaseSince;
             const bool replaced = ownedHelp != CHud::m_pHelpMessage;
             ClearOwnedHelp();
             Log(replaced ? "Autosave confirmation interrupted by another HUD message." :
-                "Autosave confirmation suspended until player control returns on foot.");
+                "Autosave confirmation suspended until player control returns.");
             return;
         } else if (pad->ConversationNoJustDown()) {
             Log("Autosave confirmation declined.");
@@ -871,6 +883,7 @@ void Update() {
             }
         } else if (retryEnabled && failureSeen) {
             phase = currentMissionIsSide ? Phase::Idle : Phase::RetryPending;
+            phaseSince = now;
         } else if (now - phaseSince >= 4000) {
             if (autosaveEnabled) Log("Mission ended without a recorded success.");
             phase = Phase::Idle;
@@ -919,7 +932,9 @@ void Update() {
     }
     if (!retryEnabled) return;
     if (phase == Phase::RetryPending) {
-        if (now - phaseSince >= 90000) {
+        const unsigned elapsed = now - phaseSince;
+        if (elapsed < retryDelayMs) return;
+        if (elapsed - retryDelayMs >= 90000) {
             phase = Phase::Idle;
         } else if (ready && ShowChoicePrompt(LocalizedText(prompts, englishDefault.data()))) {
             phase = Phase::Prompt;
@@ -975,6 +990,7 @@ void Initialize(HMODULE module) {
         restoreWeapons = ReadNumber(L"Retry", L"RestoreWeapons", 1, 0, 1) != 0;
         restoreHealthAndArmour = ReadNumber(L"Retry", L"RestoreHealthAndArmour", 1, 0, 1) != 0;
         timeoutMs = static_cast<unsigned>(ReadNumber(L"Retry", L"RetryTimeoutSeconds", 10, 1, 120)) * 1000;
+        retryDelayMs = static_cast<unsigned>(ReadNumber(L"Retry", L"RetryDelaySeconds", 3, 0, 120)) * 1000;
     }
     saveSlot = static_cast<int>(ReadNumber(L"Autosave", L"Slot", 8, 1, 8)) - 1;
     saveDelayMs = static_cast<unsigned>(ReadNumber(L"Autosave", L"DelaySeconds", 5, 0, 120)) * 1000;
